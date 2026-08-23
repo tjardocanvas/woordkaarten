@@ -31,6 +31,11 @@ from reportlab.pdfbase import pdfmetrics
 MODEL_TEKST = "gemini-2.5-flash"
 MODEL_BEELD = "gemini-2.5-flash-image"
 
+# Verhoudingen: moeten overeenkomen met de vakken in de PDF-opmaak hieronder,
+# anders wordt er onnodig van de afbeelding weggesneden.
+VERHOUDING_BEELD = "4:3"          # het illustratievak op de kaart
+VERHOUDING_ACHTERGROND = "3:4"    # de staande achtergrond van de hele kaart
+
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 LIJST_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -380,14 +385,14 @@ def prompt_achtergrond(thema: str, groep: str = "groep 5/6") -> str:
     )
 
 
-def _vraag_beeld(delen: list, api_key: str, zuinig: bool = True,
-                 pogingen: int = 3) -> bytes:
-    """Het eigenlijke beeldverzoek. Vraagt zuinig om een vierkant 1K-beeld; kent het
-    model die instelling niet, dan gaat het zonder opnieuw."""
+def _vraag_beeld(delen: list, api_key: str, verhouding: str = "1:1",
+                 zuinig: bool = True, pogingen: int = 3) -> bytes:
+    """Het eigenlijke beeldverzoek. Vraagt zuinig om een 1K-beeld in de gevraagde
+    verhouding; kent het model die instelling niet, dan gaat het zonder opnieuw."""
     def bouw(met_config: bool) -> dict:
         cfg = {"responseModalities": ["IMAGE"]}
         if met_config:
-            cfg["imageConfig"] = {"aspectRatio": "1:1", "imageSize": "1K"}
+            cfg["imageConfig"] = {"aspectRatio": verhouding, "imageSize": "1K"}
         return {"contents": [{"parts": delen}], "generationConfig": cfg}
 
     met_config = zuinig
@@ -412,9 +417,18 @@ def _vraag_beeld(delen: list, api_key: str, zuinig: bool = True,
     )
 
 
-def genereer_beeld(prompt: str, api_key: str, zuinig: bool = True) -> bytes:
+def genereer_beeld(prompt: str, api_key: str, verhouding: str = VERHOUDING_BEELD,
+                   zuinig: bool = True) -> bytes:
     """Vraagt een nieuwe afbeelding op en geeft de ruwe PNG-bytes terug."""
-    return _vraag_beeld([{"text": prompt}], api_key, zuinig)
+    return _vraag_beeld([{"text": prompt}], api_key, verhouding, zuinig)
+
+
+def genereer_achtergrond(thema: str, groep: str, api_key: str, wens: str = "") -> bytes:
+    """Maakt de staande achtergrond voor de kaarten."""
+    prompt = prompt_achtergrond(thema, groep)
+    if wens and wens.strip():
+        prompt += f"\n\nExtra aanwijzing: {wens.strip()}"
+    return _vraag_beeld([{"text": prompt}], api_key, VERHOUDING_ACHTERGROND)
 
 
 def bewerk_beeld(blob: bytes, wens: str, api_key: str,
@@ -430,7 +444,7 @@ def bewerk_beeld(blob: bytes, wens: str, api_key: str,
                          "data": base64.b64encode(blob).decode()}},
         {"text": opdracht},
     ]
-    return _vraag_beeld(delen, api_key, zuinig)
+    return _vraag_beeld(delen, api_key, VERHOUDING_BEELD, zuinig)
 
 
 def genereer_beeld_extra(begrip: str, uitleg: str, wens: str, api_key: str,
@@ -539,8 +553,8 @@ VOOR_H = 110 * mm
 ACHTER_H = 50 * mm
 INSET = 7 * mm
 
-BEELD_B = 64 * mm
-BEELD_H = 50 * mm
+BEELD_B = 72 * mm
+BEELD_H = 54 * mm          # exact 4:3, gelijk aan VERHOUDING_BEELD
 VLAG_B = 17 * mm
 VLAG_H = 11 * mm
 

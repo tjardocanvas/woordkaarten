@@ -269,9 +269,8 @@ if "tabel" in st.session_state:
 
             if not achtergrond and st.session_state.get("thema"):
                 try:
-                    achtergrond = kaarten.genereer_beeld(
-                        kaarten.prompt_achtergrond(st.session_state["thema"],
-                                                   st.session_state["groep"]), sleutel
+                    achtergrond = kaarten.genereer_achtergrond(
+                        st.session_state["thema"], st.session_state["groep"], sleutel
                     )
                     st.session_state["achtergrond"] = achtergrond
                 except kaarten.QuotaFout as e:
@@ -400,11 +399,11 @@ if st.session_state.get("pdf"):
             if st.button("Nieuwe achtergrond maken"):
                 with st.spinner("Bezig…"):
                     try:
-                        basis = kaarten.prompt_achtergrond(st.session_state.get("thema", ""),
-                                                          st.session_state.get("groep", "groep 5/6"))
-                        if achtergrond_wens.strip():
-                            basis += f"\n\nExtra aanwijzing: {achtergrond_wens.strip()}"
-                        st.session_state["achtergrond"] = kaarten.genereer_beeld(basis, sleutel)
+                        st.session_state["achtergrond"] = kaarten.genereer_achtergrond(
+                            st.session_state.get("thema", ""),
+                            st.session_state.get("groep", "groep 5/6"),
+                            sleutel, achtergrond_wens,
+                        )
                         herbouw_pdf()
                         st.success("Nieuwe achtergrond gemaakt.")
                     except kaarten.ApiFout as e:
