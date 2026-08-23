@@ -41,6 +41,45 @@ class ApiFout(Exception):
     pass
 
 
+class QuotaFout(ApiFout):
+    """Google weigert wegens quotum (429). Vaak: geen beeldquotum op dit account."""
+
+    def __init__(self, boodschap, wacht=None):
+        super().__init__(boodschap)
+        self.wacht = wacht
+
+
+def _lees_429(r) -> QuotaFout:
+    """Haalt uit een 429-antwoord of dit tijdelijk is of een harde limiet."""
+    wacht, limiet = None, None
+    try:
+        details = r.json().get("error", {}).get("details", [])
+        for d in details:
+            if d.get("@type", "").endswith("RetryInfo"):
+                m = re.match(r"(\d+(?:\.\d+)?)s", d.get("retryDelay", ""))
+                if m:
+                    wacht = float(m.group(1))
+            if d.get("@type", "").endswith("QuotaFailure"):
+                for v in d.get("violations", []):
+                    if str(v.get("quotaValue", "")) == "0":
+                        limiet = v.get("quotaId", "quotum")
+    except Exception:
+        pass
+
+    if limiet is not None:
+        return QuotaFout(
+            "Dit account heeft geen quotum voor dit model (de limiet staat op nul). "
+            "Dat is bijna altijd omdat beeldgeneratie niet in de gratis tier zit. "
+            "Zet in Google AI Studio onder Billing betaald tegoed klaar, of maak de "
+            "kaarten zonder illustraties."
+        )
+    return QuotaFout(
+        "De limiet is even bereikt. Dit gaat vanzelf over — wacht een minuut en "
+        "probeer opnieuw.",
+        wacht=wacht,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # MODELLEN OPZOEKEN
 # ─────────────────────────────────────────────────────────────────────────────
@@ -127,7 +166,7 @@ def _post(model: str, body: dict, api_key: str, timeout: int = 180) -> dict:
         timeout=timeout,
     )
     if r.status_code == 429:
-        raise ApiFout("rate_limit")
+        raise _lees_429(r)
     if r.status_code in (400, 403, 404):
         raise ApiFout(
             f"Het model '{model}' werkt niet ({r.status_code}). Waarschijnlijk bestaat "
@@ -248,11 +287,15 @@ def genereer_beeld(prompt: str, api_key: str, pogingen: int = 3) -> bytes:
     for poging in range(1, pogingen + 1):
         try:
             data = _post(MODEL_BEELD, body, api_key)
-        except ApiFout as e:
-            if str(e) == "rate_limit":
-                time.sleep(15 * poging)
-                laatste = e
-                continue
+        except QuotaFout as e:
+            if e.wacht is None:
+                raise          # harde limiet: doorproberen heeft geen zin
+            if poging == pogingen:
+                raise
+            time.sleep(min(e.wacht + 2, 30))
+            laatste = e
+            continue
+        except ApiFout:
             raise
         for kandidaat in data.get("candidates", []):
             for deel in kandidaat.get("content", {}).get("parts", []):

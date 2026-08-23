@@ -214,6 +214,7 @@ if "tabel" in st.session_state:
         if met_beeld:
             balk = st.progress(0.0, "Achtergrond maken…")
             totaal = len(rijen) + 1
+            geblokkeerd = None
 
             if not achtergrond and st.session_state.get("thema"):
                 try:
@@ -221,23 +222,37 @@ if "tabel" in st.session_state:
                         kaarten.prompt_achtergrond(st.session_state["thema"]), sleutel
                     )
                     st.session_state["achtergrond"] = achtergrond
+                except kaarten.QuotaFout as e:
+                    geblokkeerd = str(e)
                 except kaarten.ApiFout as e:
-                    st.warning(f"Achtergrond overgeslagen: {e}")
+                    st.warning(f"De achtergrond lukte niet: {e}")
 
-            for i, rij in enumerate(rijen, start=1):
-                begrip = rij["begrip"]
-                balk.progress(i / totaal, f"Illustratie {i} van {len(rijen)}: {begrip}")
-                if begrip in plaatjes:
-                    continue
-                try:
-                    plaatjes[begrip] = kaarten.genereer_beeld(
-                        kaarten.prompt_begrip(begrip, rij.get("uitleg", "")), sleutel
-                    )
-                except kaarten.ApiFout as e:
-                    mislukt.append(f"{begrip} ({e})")
+            if not geblokkeerd:
+                for i, rij in enumerate(rijen, start=1):
+                    begrip = rij["begrip"]
+                    balk.progress(i / totaal, f"Illustratie {i} van {len(rijen)}: {begrip}")
+                    if begrip in plaatjes:
+                        continue
+                    try:
+                        plaatjes[begrip] = kaarten.genereer_beeld(
+                            kaarten.prompt_begrip(begrip, rij.get("uitleg", "")), sleutel
+                        )
+                    except kaarten.QuotaFout as e:
+                        geblokkeerd = str(e)
+                        break
+                    except kaarten.ApiFout as e:
+                        mislukt.append(f"{begrip} ({e})")
 
             st.session_state["plaatjes"] = plaatjes
-            balk.progress(1.0, "Klaar")
+            balk.empty()
+
+            if geblokkeerd:
+                st.error(geblokkeerd)
+                st.info(
+                    "De kaarten hieronder zijn wel gemaakt, met lege vakjes waar de "
+                    "illustraties komen. Zodra beeldgeneratie werkt kun je ze opnieuw "
+                    "maken; de tabel blijft staan."
+                )
 
         pdf = kaarten.bouw_pdf(rijen, plaatjes, achtergrond, snijlijnen)
         st.session_state["pdf"] = pdf
