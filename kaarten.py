@@ -19,7 +19,7 @@ from pathlib import Path
 import requests
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
-from reportlab.lib.colors import Color, white, black, HexColor
+from reportlab.lib.colors import white, black, HexColor
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.pdfbase import pdfmetrics
 
@@ -221,15 +221,19 @@ def _post(model: str, body: dict, api_key: str, timeout: int = 180,
 SCHEMA_PROMPT = """\
 Hieronder staat de tekst van een begrippenlijst uit een lesmethode voor het basisonderwijs.
 
-Haal hier twee dingen uit:
+Haal hier drie dingen uit:
 1. Het thema van het hoofdstuk. Dat staat meestal als kop op de pagina, los van de lessen.
-2. Alle begrippen, per les.
+2. Voor welke groep de lijst bedoeld is, als dat ergens vermeld staat (vaak in de
+   voettekst, bijvoorbeeld "Groep 3/4").
+3. Alle begrippen, per les.
 
 Geef uitsluitend JSON terug, zonder toelichting en zonder markdown-backticks, in deze vorm:
 
-{"thema": "...", "begrippen": [{"les": "Les 1", "begrip": "...", "uitleg": "...", "engels": "...", "fries": "...", "fries_onzeker": false}]}
+{"thema": "...", "groep": "groep 3/4", "begrippen": [{"les": "Les 1", "begrip": "...", "uitleg": "...", "engels": "...", "fries": "...", "fries_onzeker": false}]}
 
 Regels:
+- groep: exact een van "groep 3/4", "groep 5/6" of "groep 7/8". Staat het er niet in,
+  laat het veld dan leeg.
 - begrip: letterlijk overnemen inclusief lidwoord ("de wortel", "het voedsel").
   Werkwoorden in het hele werkwoord ("groeien").
 - uitleg: letterlijk overnemen uit de tekst. Niets samenvatten, niets verzinnen.
@@ -250,6 +254,22 @@ def tekst_uit_pdf(bestand) -> str:
     lezer = PdfReader(bestand)
     delen = [(bladzijde.extract_text() or "") for bladzijde in lezer.pages]
     return "\n".join(delen).strip()
+
+
+def raad_groep(tekst: str) -> str:
+    """Zoekt in de tekst naar een groepsaanduiding zoals 'Groep 3/4'."""
+    m = re.search(r"groep\s*(\d)\s*[/\-–]\s*(\d)", tekst, re.I)
+    if m:
+        kandidaat = f"groep {m.group(1)}/{m.group(2)}"
+        if kandidaat in GROEPEN:
+            return kandidaat
+    m = re.search(r"groep\s*(\d)\b", tekst, re.I)
+    if m:
+        n = int(m.group(1))
+        for g in GROEPEN:
+            if str(n) in g.replace("groep ", "").split("/"):
+                return g
+    return ""
 
 
 def lees_begrippenlijst(tekst: str, api_key: str) -> dict:
@@ -278,6 +298,9 @@ def lees_begrippenlijst(tekst: str, api_key: str) -> dict:
 
     if not resultaat.get("begrippen"):
         raise ApiFout("Er zijn geen begrippen gevonden in dit bestand.")
+
+    if resultaat.get("groep") not in GROEPEN:
+        resultaat["groep"] = raad_groep(tekst)
     return resultaat
 
 
@@ -285,31 +308,66 @@ def lees_begrippenlijst(tekst: str, api_key: str) -> dict:
 # BEELDGENERATIE
 # ─────────────────────────────────────────────────────────────────────────────
 
-STIJL_BEGRIP = (
-    "Eenvoudige, duidelijke kinderboek-illustratie. Eén centraal onderwerp, groot in "
-    "beeld. Vriendelijke heldere kleuren, zachte dikke lijnen. Effen lichte achtergrond, "
-    "geen decor eromheen. Geen tekst, geen letters, geen cijfers. Vierkante "
-    "beeldverhouding. Geschikt voor kinderen van 6 tot 8 jaar."
+GROEPEN = ["groep 3/4", "groep 5/6", "groep 7/8"]
+
+BASISREGELS = (
+    "Eén onderwerp, groot en centraal in beeld. Effen lichte achtergrond zonder decor. "
+    "Geen tekst, geen letters, geen cijfers, geen bijschriften. Vierkante beeldverhouding."
 )
 
+STIJLEN = {
+    "groep 3/4": (
+        "Heldere, eenvoudige illustratie met duidelijke vormen en rustige kleuren. "
+        "Herkenbaar en zakelijk, zoals in een schoolboek. "
+        "GEEN cartoonstijl: geen gezichtjes op voorwerpen, geen grote glanzende ogen, "
+        "geen glimlachende dieren, geen schattige of zoetsappige weergave, geen glitter "
+        "of sterretjes. Natuurgetrouwe verhoudingen."
+    ),
+    "groep 5/6": (
+        "Informatieve illustratie zoals in een leerboek of natuurgids. Natuurlijke "
+        "kleuren, correcte verhoudingen, weinig stilering. "
+        "GEEN cartoonstijl, geen vermenselijkte voorwerpen of dieren, niets schattigs. "
+        "Neutraal en feitelijk, alsof het uit een encyclopedie komt."
+    ),
+    "groep 7/8": (
+        "Realistische, zakelijke weergave: een natuurgetrouwe illustratie of een "
+        "fotografisch beeld. Natuurlijke kleuren en belichting, correcte verhoudingen, "
+        "veel detail. "
+        "GEEN cartoonstijl, geen stilering, geen vermenselijking. Neutraal en informatief, "
+        "zoals beeldmateriaal in een schoolboek voor de bovenbouw."
+    ),
+}
 
-def prompt_begrip(begrip: str, uitleg: str) -> str:
+STIJLEN_ACHTERGROND = {
+    "groep 3/4": "Illustratiestijl met rustige, heldere kleuren. Vriendelijk maar niet kinderachtig.",
+    "groep 5/6": "Realistische illustratiestijl met natuurlijke kleuren.",
+    "groep 7/8": "Fotografisch of fotorealistisch, met natuurlijke belichting en kleuren.",
+}
+
+
+def _stijl(groep: str) -> str:
+    return STIJLEN.get(groep, STIJLEN["groep 5/6"])
+
+
+def prompt_begrip(begrip: str, uitleg: str, groep: str = "groep 5/6") -> str:
     kern = re.sub(r"^(de|het)\s+", "", begrip)
     return (
-        f"Maak een illustratie van het begrip: {kern}.\n"
-        f"Betekenis: {uitleg}\n\n{STIJL_BEGRIP}\n"
-        f"Houd het simpel en herkenbaar. Bij het woord 'wortel' teken je gewoon een wortel, "
-        f"niet een heel tuinlandschap. Toon precies waar het woord over gaat, niet meer."
+        f"Maak een afbeelding van het begrip: {kern}.\n"
+        f"Betekenis: {uitleg}\n\n"
+        f"{_stijl(groep)}\n{BASISREGELS}\n\n"
+        f"Houd het simpel en letterlijk. Bij het woord 'wortel' toon je gewoon een wortel, "
+        f"niet een heel tuinlandschap. Toon precies waar het woord over gaat, niet meer. "
+        f"Bedoeld voor leerlingen in {groep} van de basisschool."
     )
 
 
-def prompt_achtergrond(thema: str) -> str:
+def prompt_achtergrond(thema: str, groep: str = "groep 5/6") -> str:
     return (
-        f"Maak een achtergrondillustratie voor lesmateriaal met het thema: {thema}.\n\n"
-        f"Sfeervol en kleurrijk, passend bij het thema. Rustige compositie zonder druk "
-        f"detail in het midden, want daar komen witte kaarten overheen. Geen tekst, geen "
-        f"letters, geen mensen, geen dieren. Staande beeldverhouding. Illustratiestijl, "
-        f"geschikt voor kinderen van 6 tot 8 jaar."
+        f"Maak een achtergrondafbeelding voor lesmateriaal met het thema: {thema}.\n\n"
+        f"{STIJLEN_ACHTERGROND.get(groep, STIJLEN_ACHTERGROND['groep 5/6'])} "
+        f"Rustige compositie zonder druk detail in het midden, want daar komen witte "
+        f"kaarten overheen. Geen tekst, geen letters, geen mensen, geen dieren. "
+        f"Staande beeldverhouding. Bedoeld voor {groep} van de basisschool."
     )
 
 
@@ -333,12 +391,13 @@ def genereer_beeld(prompt: str, api_key: str, pogingen: int = 3) -> bytes:
     )
 
 
-def bewerk_beeld(blob: bytes, wens: str, api_key: str, pogingen: int = 3) -> bytes:
+def bewerk_beeld(blob: bytes, wens: str, api_key: str,
+                 groep: str = "groep 5/6", pogingen: int = 3) -> bytes:
     """Past een bestaande illustratie aan volgens de wens van de gebruiker."""
     opdracht = (
-        f"Pas deze illustratie aan. Wat er anders moet: {wens}\n\n"
-        f"Verander verder zo min mogelijk aan het beeld. Houd dezelfde stijl aan: "
-        f"{STIJL_BEGRIP}"
+        f"Pas deze afbeelding aan. Wat er anders moet: {wens}\n\n"
+        f"Verander verder zo min mogelijk aan het beeld. Houd deze stijl aan: "
+        f"{_stijl(groep)}"
     )
     body = {
         "contents": [{"parts": [
@@ -362,9 +421,10 @@ def bewerk_beeld(blob: bytes, wens: str, api_key: str, pogingen: int = 3) -> byt
     )
 
 
-def genereer_beeld_extra(begrip: str, uitleg: str, wens: str, api_key: str) -> bytes:
+def genereer_beeld_extra(begrip: str, uitleg: str, wens: str, api_key: str,
+                         groep: str = "groep 5/6") -> bytes:
     """Maakt een nieuwe illustratie, met een extra aanwijzing van de leerkracht."""
-    prompt = prompt_begrip(begrip, uitleg)
+    prompt = prompt_begrip(begrip, uitleg, groep)
     if wens and wens.strip():
         prompt += f"\n\nExtra aanwijzing van de leerkracht: {wens.strip()}"
     return genereer_beeld(prompt, api_key)
@@ -522,7 +582,7 @@ def _dek_beeld(c, blob, x, y, b, h, radius=None):
     c.restoreState()
 
 
-def _teken_kaart(c, x, y, rij, plaatje, achtergrond, snijlijnen):
+def _teken_kaart(c, x, y, rij, plaatje, achtergrond):
     if achtergrond:
         _dek_beeld(c, achtergrond, x, y, KAART_B, KAART_H)
     else:
@@ -581,14 +641,8 @@ def _teken_kaart(c, x, y, rij, plaatje, achtergrond, snijlijnen):
         c.setFont("Helvetica-Bold", g)
         c.drawString(tekst_x, ry + 3 * mm, rij[veld])
 
-    if snijlijnen:
-        c.setStrokeColor(HexColor("#999999"))
-        c.setLineWidth(0.3)
-        c.rect(x, y, KAART_B, KAART_H)
 
-
-def bouw_pdf(rijen, plaatjes: dict, achtergrond: bytes | None,
-             snijlijnen: bool = True) -> bytes:
+def bouw_pdf(rijen, plaatjes: dict, achtergrond: bytes | None) -> bytes:
     """Bouwt de PDF liggend, twee kaarten per pagina, en geeft hem terug als bytes."""
     buffer = io.BytesIO()
     liggend = (A4[1], A4[0])
@@ -603,7 +657,7 @@ def bouw_pdf(rijen, plaatjes: dict, achtergrond: bytes | None,
         if i and pos == 0:
             c.showPage()
         x = marge_x + pos * (KAART_B + marge_x)
-        _teken_kaart(c, x, y, rij, plaatjes.get(rij["begrip"]), achtergrond, snijlijnen)
+        _teken_kaart(c, x, y, rij, plaatjes.get(rij["begrip"]), achtergrond)
 
     c.save()
     return buffer.getvalue()

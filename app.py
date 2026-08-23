@@ -141,6 +141,7 @@ if bestand and st.button("Lees de lijst in", type="primary"):
             else:
                 resultaat = kaarten.lees_begrippenlijst(tekst, sleutel)
                 st.session_state["thema"] = resultaat.get("thema", "")
+                st.session_state["groep"] = resultaat.get("groep", "") or "groep 5/6"
                 st.session_state["tabel"] = pd.DataFrame(
                     [{k: b.get(k, "") for k in KOLOMMEN} for b in resultaat["begrippen"]]
                 )
@@ -155,10 +156,28 @@ if bestand and st.button("Lees de lijst in", type="primary"):
 if "tabel" in st.session_state:
     st.subheader("2. Controleren")
 
-    st.session_state["thema"] = st.text_input(
-        "Thema van het hoofdstuk",
-        value=st.session_state.get("thema", ""),
-        help="Bepaalt de achtergrond van de kaarten.",
+    vak_thema, vak_groep = st.columns([3, 2])
+    with vak_thema:
+        st.session_state["thema"] = st.text_input(
+            "Thema van het hoofdstuk",
+            value=st.session_state.get("thema", ""),
+            help="Bepaalt de achtergrond van de kaarten.",
+        )
+    with vak_groep:
+        huidige = st.session_state.get("groep", "groep 5/6")
+        st.session_state["groep"] = st.selectbox(
+            "Voor welke groep?",
+            kaarten.GROEPEN,
+            index=kaarten.GROEPEN.index(huidige) if huidige in kaarten.GROEPEN else 1,
+            help="Bepaalt hoe de afbeeldingen eruit komen te zien: van eenvoudig en "
+                 "helder tot realistisch en fotografisch.",
+        )
+    st.caption(
+        {
+            "groep 3/4": "Heldere, eenvoudige afbeeldingen met duidelijke vormen.",
+            "groep 5/6": "Informatieve afbeeldingen zoals in een leerboek, natuurlijke kleuren.",
+            "groep 7/8": "Realistische, fotografische afbeeldingen met veel detail.",
+        }[st.session_state["groep"]]
     )
 
     onzeker = st.session_state.get("onzeker") or []
@@ -192,18 +211,14 @@ if "tabel" in st.session_state:
 
     st.subheader("3. Kaarten maken")
 
-    kolom1, kolom2 = st.columns(2)
     beeld_mogelijk = st.session_state.get("beeld_mogelijk", True)
-    with kolom1:
-        met_beeld = st.toggle(
-            "Met illustraties",
-            value=beeld_mogelijk,
-            disabled=not beeld_mogelijk,
-            help="Uit: sneller en gratis, maar met lege vakjes."
-            if beeld_mogelijk else "Dit account heeft geen beeldmodel beschikbaar.",
-        )
-    with kolom2:
-        snijlijnen = st.toggle("Snijlijnen tonen", value=True)
+    met_beeld = st.toggle(
+        "Met illustraties",
+        value=beeld_mogelijk,
+        disabled=not beeld_mogelijk,
+        help="Uit: sneller en gratis, maar met lege vakjes."
+        if beeld_mogelijk else "Dit account heeft geen beeldmodel beschikbaar.",
+    )
 
     if st.button("Maak de kaarten", type="primary"):
         rijen = tabel.fillna("").to_dict("records")
@@ -225,7 +240,8 @@ if "tabel" in st.session_state:
             if not achtergrond and st.session_state.get("thema"):
                 try:
                     achtergrond = kaarten.genereer_beeld(
-                        kaarten.prompt_achtergrond(st.session_state["thema"]), sleutel
+                        kaarten.prompt_achtergrond(st.session_state["thema"],
+                                                   st.session_state["groep"]), sleutel
                     )
                     st.session_state["achtergrond"] = achtergrond
                 except kaarten.QuotaFout as e:
@@ -242,7 +258,8 @@ if "tabel" in st.session_state:
                         continue
                     try:
                         plaatjes[begrip] = kaarten.genereer_beeld(
-                            kaarten.prompt_begrip(begrip, rij.get("uitleg", "")), sleutel
+                            kaarten.prompt_begrip(begrip, rij.get("uitleg", ""),
+                                                  st.session_state["groep"]), sleutel
                         )
                         op_rij = 0
                     except kaarten.QuotaFout as e:
@@ -268,10 +285,8 @@ if "tabel" in st.session_state:
                     "dus je betaalt niets dubbel."
                 )
 
-        pdf = kaarten.bouw_pdf(rijen, plaatjes, achtergrond, snijlijnen)
-        st.session_state["pdf"] = pdf
+        st.session_state["pdf"] = kaarten.bouw_pdf(rijen, plaatjes, achtergrond)
         st.session_state["rijen"] = rijen
-        st.session_state["snijlijnen"] = snijlijnen
 
         if mislukt:
             st.warning("Deze illustraties lukten niet: " + "; ".join(mislukt))
@@ -287,7 +302,6 @@ def herbouw_pdf():
             st.session_state["rijen"],
             st.session_state.get("plaatjes", {}),
             st.session_state.get("achtergrond"),
-            st.session_state.get("snijlijnen", True),
         )
 
 
@@ -326,7 +340,7 @@ if st.session_state.get("pdf"):
                     with st.spinner("Bezig met aanpassen…"):
                         try:
                             st.session_state["plaatjes"][keuze] = kaarten.bewerk_beeld(
-                                plaatjes[keuze], wens, sleutel
+                                plaatjes[keuze], wens, sleutel, st.session_state.get("groep", "groep 5/6")
                             )
                             herbouw_pdf()
                             st.success(f"'{keuze}' is aangepast.")
@@ -340,7 +354,8 @@ if st.session_state.get("pdf"):
                 with st.spinner("Bezig met maken…"):
                     try:
                         st.session_state["plaatjes"][keuze] = kaarten.genereer_beeld_extra(
-                            keuze, (rij or {}).get("uitleg", ""), wens, sleutel
+                            keuze, (rij or {}).get("uitleg", ""), wens, sleutel,
+                            st.session_state.get("groep", "groep 5/6")
                         )
                         herbouw_pdf()
                         st.success(f"'{keuze}' is opnieuw gemaakt.")
@@ -355,7 +370,8 @@ if st.session_state.get("pdf"):
             if st.button("Nieuwe achtergrond maken"):
                 with st.spinner("Bezig…"):
                     try:
-                        basis = kaarten.prompt_achtergrond(st.session_state.get("thema", ""))
+                        basis = kaarten.prompt_achtergrond(st.session_state.get("thema", ""),
+                                                          st.session_state.get("groep", "groep 5/6"))
                         if achtergrond_wens.strip():
                             basis += f"\n\nExtra aanwijzing: {achtergrond_wens.strip()}"
                         st.session_state["achtergrond"] = kaarten.genereer_beeld(basis, sleutel)
