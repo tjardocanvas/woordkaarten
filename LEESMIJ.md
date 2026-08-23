@@ -54,17 +54,17 @@ illustraties* uit voor een gratis proefdruk met lege vakjes.
 
 ## Onderhoud
 
-In `kaarten.py` staan bovenin twee modelnamen:
+De app vraagt bij het opstarten aan Google welke modellen jouw account mag gebruiken,
+en kiest daar zelf het beste tekst- en beeldmodel uit. Wisselt Google de modellen om,
+dan pikt de app dat vanzelf op — je hoeft niets aan te passen.
 
-```python
-MODEL_TEKST = "gemini-2.5-flash"
-MODEL_BEELD = "gemini-2.5-flash-image"
-```
+Wil je toch een ander model: in de zijbalk links staan twee keuzelijsten met alles wat
+beschikbaar is. Met *Opnieuw zoeken* ververs je die lijst.
 
-Google wisselt beeldmodellen regelmatig; `gemini-2.5-flash-image` heeft een
-afloopdatum in oktober 2026. Krijgt de app een foutmelding dat het model niet bestaat
-of niet is vrijgegeven, kijk dan op ai.google.dev/gemini-api/docs/pricing welk model
-actueel is en pas die regel aan.
+Heeft je account geen beeldmodel, dan zegt de zijbalk dat en wordt de schakelaar
+*Met illustraties* uitgezet. Kaarten maken kan dan nog steeds, alleen zonder plaatjes.
+Beeldmodellen komen meestal pas beschikbaar zodra je in Google AI Studio betaald tegoed
+klaarzet.
 
 Wil je andere kaartafmetingen of een andere indeling: de maten staan onder
 `PDF-OPMAAK` in `kaarten.py`.

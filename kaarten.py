@@ -32,12 +32,91 @@ MODEL_TEKST = "gemini-2.5-flash"
 MODEL_BEELD = "gemini-2.5-flash-image"
 
 ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+LIJST_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 
 VLAGGEN = Path("vlaggen")
 
 
 class ApiFout(Exception):
     pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MODELLEN OPZOEKEN
+# ─────────────────────────────────────────────────────────────────────────────
+# Google hernoemt en pensioneert modellen regelmatig. In plaats van een vaste
+# naam vragen we het account gewoon welke modellen er zijn en kiezen we de beste.
+
+def _versie(naam: str) -> float:
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", naam)
+    return float(m.group(1)) if m else 0.0
+
+
+def lijst_modellen(api_key: str) -> list[dict]:
+    """Haalt op welke modellen dit account mag gebruiken."""
+    modellen, token = [], None
+    for _ in range(5):
+        params = {"pageSize": 200}
+        if token:
+            params["pageToken"] = token
+        r = requests.get(LIJST_ENDPOINT, headers={"x-goog-api-key": api_key},
+                         params=params, timeout=60)
+        if r.status_code == 403:
+            raise ApiFout(
+                "De sleutel wordt niet geaccepteerd (403). Controleer of je hem goed "
+                "hebt overgenomen in de Secrets van de app."
+            )
+        if r.status_code != 200:
+            raise ApiFout(f"Kon de modellenlijst niet ophalen ({r.status_code}).")
+        data = r.json()
+        modellen += data.get("models", [])
+        token = data.get("nextPageToken")
+        if not token:
+            break
+
+    resultaat = []
+    for m in modellen:
+        naam = m.get("name", "").replace("models/", "")
+        if "generateContent" not in m.get("supportedGenerationMethods", []):
+            continue
+        resultaat.append({
+            "naam": naam,
+            "omschrijving": m.get("displayName", naam),
+            "versie": _versie(naam),
+        })
+    return resultaat
+
+
+def _uit(naam: str, *woorden) -> bool:
+    return not any(w in naam for w in woorden)
+
+
+def kies_tekstmodel(modellen: list[dict]) -> str | None:
+    kandidaten = [m for m in modellen if _uit(
+        m["naam"], "image", "embedding", "aqa", "tts", "live", "native-audio", "veo")]
+    if not kandidaten:
+        return None
+    kandidaten.sort(key=lambda m: (
+        m["versie"],
+        "flash" in m["naam"],
+        "lite" not in m["naam"],
+        "preview" not in m["naam"],
+        "exp" not in m["naam"],
+    ), reverse=True)
+    return kandidaten[0]["naam"]
+
+
+def kies_beeldmodel(modellen: list[dict]) -> str | None:
+    kandidaten = [m for m in modellen
+                  if "image" in m["naam"] and _uit(m["naam"], "embedding")]
+    if not kandidaten:
+        return None
+    kandidaten.sort(key=lambda m: (
+        m["versie"],
+        "flash" in m["naam"],
+        "preview" not in m["naam"],
+    ), reverse=True)
+    return kandidaten[0]["naam"]
 
 
 def _post(model: str, body: dict, api_key: str, timeout: int = 180) -> dict:
@@ -51,9 +130,9 @@ def _post(model: str, body: dict, api_key: str, timeout: int = 180) -> dict:
         raise ApiFout("rate_limit")
     if r.status_code in (400, 403, 404):
         raise ApiFout(
-            f"De API weigert dit verzoek ({r.status_code}). Meestal betekent dat dat het "
-            f"model niet meer onder deze naam bestaat, of dat het niet is vrijgegeven op "
-            f"dit account. Controleer ai.google.dev/gemini-api/docs/pricing."
+            f"Het model '{model}' werkt niet ({r.status_code}). Waarschijnlijk bestaat "
+            f"het niet meer onder deze naam, of is het niet vrijgegeven op dit account. "
+            f"Kies links in de zijbalk een ander model."
         )
     if r.status_code != 200:
         raise ApiFout(f"API-fout {r.status_code}: {r.text[:300]}")

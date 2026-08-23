@@ -31,6 +31,62 @@ def api_key() -> str:
 KOLOMMEN = ["les", "begrip", "uitleg", "engels", "fries"]
 
 
+@st.cache_data(show_spinner=False, ttl=3600)
+def zoek_modellen(sleutel: str):
+    return kaarten.lijst_modellen(sleutel)
+
+
+def kies_modellen(sleutel: str) -> bool:
+    """Zoekt uit welke modellen dit account mag gebruiken en zet ze klaar.
+    Geeft False terug als er iets mis is."""
+    try:
+        modellen = zoek_modellen(sleutel)
+    except kaarten.ApiFout as e:
+        st.sidebar.error(str(e))
+        return False
+
+    if not modellen:
+        st.sidebar.error("Dit account heeft geen bruikbare modellen.")
+        return False
+
+    tekstopties = sorted(m["naam"] for m in modellen
+                         if "image" not in m["naam"] and "embedding" not in m["naam"])
+    beeldopties = sorted(m["naam"] for m in modellen if "image" in m["naam"])
+
+    st.sidebar.subheader("Modellen")
+    st.sidebar.caption(
+        "Automatisch gekozen uit wat jouw account mag gebruiken. Meestal hoef je hier niets aan te doen."
+    )
+
+    standaard_tekst = kaarten.kies_tekstmodel(modellen)
+    kaarten.MODEL_TEKST = st.sidebar.selectbox(
+        "Voor het inlezen van de lijst",
+        tekstopties,
+        index=tekstopties.index(standaard_tekst) if standaard_tekst in tekstopties else 0,
+    )
+
+    if beeldopties:
+        standaard_beeld = kaarten.kies_beeldmodel(modellen)
+        kaarten.MODEL_BEELD = st.sidebar.selectbox(
+            "Voor de illustraties",
+            beeldopties,
+            index=beeldopties.index(standaard_beeld) if standaard_beeld in beeldopties else 0,
+        )
+        st.session_state["beeld_mogelijk"] = True
+    else:
+        st.session_state["beeld_mogelijk"] = False
+        st.sidebar.info(
+            "Dit account heeft geen beeldmodel. Je kunt wel kaarten maken, maar zonder "
+            "illustraties. Zet in Google AI Studio betaald tegoed klaar om beeld vrij te geven."
+        )
+
+    if st.sidebar.button("Opnieuw zoeken"):
+        zoek_modellen.clear()
+        st.rerun()
+
+    return True
+
+
 def leeg_geheugen(*sleutels):
     for s in sleutels:
         st.session_state.pop(s, None)
@@ -51,6 +107,14 @@ if not sleutel:
         "app (of als omgevingsvariabele wanneer je lokaal draait)."
     )
     st.stop()
+
+with st.spinner("Verbinding maken…"):
+    if not kies_modellen(sleutel):
+        st.error(
+            "Er kon geen verbinding worden gemaakt met de API. Kijk in de zijbalk links "
+            "wat er misgaat."
+        )
+        st.stop()
 
 
 # ── stap 1: begrippenlijst inlezen ──────────────────────────────────────────
@@ -123,9 +187,15 @@ if "tabel" in st.session_state:
     st.subheader("3. Kaarten maken")
 
     kolom1, kolom2 = st.columns(2)
+    beeld_mogelijk = st.session_state.get("beeld_mogelijk", True)
     with kolom1:
-        met_beeld = st.toggle("Met illustraties", value=True,
-                              help="Uit: sneller en gratis, maar met lege vakjes.")
+        met_beeld = st.toggle(
+            "Met illustraties",
+            value=beeld_mogelijk,
+            disabled=not beeld_mogelijk,
+            help="Uit: sneller en gratis, maar met lege vakjes."
+            if beeld_mogelijk else "Dit account heeft geen beeldmodel beschikbaar.",
+        )
     with kolom2:
         snijlijnen = st.toggle("Snijlijnen tonen", value=True)
 
