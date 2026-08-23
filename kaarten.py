@@ -49,6 +49,10 @@ class QuotaFout(ApiFout):
         self.wacht = wacht
 
 
+class DrukFout(ApiFout):
+    """Google heeft het te druk (5xx). Gaat vanzelf over."""
+
+
 def _lees_429(r) -> QuotaFout:
     """Haalt uit een 429-antwoord of dit tijdelijk is of een harde limiet."""
     wacht, limiet = None, None
@@ -158,24 +162,56 @@ def kies_beeldmodel(modellen: list[dict]) -> str | None:
     return kandidaten[0]["naam"]
 
 
-def _post(model: str, body: dict, api_key: str, timeout: int = 180) -> dict:
-    r = requests.post(
-        ENDPOINT.format(model=model),
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=body,
-        timeout=timeout,
-    )
-    if r.status_code == 429:
-        raise _lees_429(r)
-    if r.status_code in (400, 403, 404):
-        raise ApiFout(
-            f"Het model '{model}' werkt niet ({r.status_code}). Waarschijnlijk bestaat "
-            f"het niet meer onder deze naam, of is het niet vrijgegeven op dit account. "
-            f"Kies links in de zijbalk een ander model."
-        )
-    if r.status_code != 200:
+def _post(model: str, body: dict, api_key: str, timeout: int = 180,
+          pogingen: int = 5) -> dict:
+    """Eén API-verzoek, met geduld voor tijdelijke storingen."""
+    for poging in range(1, pogingen + 1):
+        laatste_wacht = min(4 * 2 ** (poging - 1), 45)   # 4, 8, 16, 32, 45 seconden
+        try:
+            r = requests.post(
+                ENDPOINT.format(model=model),
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=body,
+                timeout=timeout,
+            )
+        except requests.Timeout:
+            if poging == pogingen:
+                raise DrukFout("Het verzoek duurde te lang. Probeer het straks opnieuw.")
+            time.sleep(laatste_wacht)
+            continue
+        except requests.RequestException as e:
+            raise ApiFout(f"Geen verbinding met de API: {e}") from e
+
+        if r.status_code == 200:
+            return r.json()
+
+        if r.status_code == 429:
+            fout = _lees_429(r)
+            if fout.wacht is None or poging == pogingen:
+                raise fout
+            time.sleep(min(fout.wacht + 2, 45))
+            continue
+
+        if r.status_code >= 500:
+            if poging == pogingen:
+                raise DrukFout(
+                    "Het model heeft het te druk bij Google. Dat is tijdelijk. Probeer "
+                    "het over een paar minuten opnieuw, of kies in de zijbalk een ander "
+                    "model — een minder populair model heeft er vaak geen last van."
+                )
+            time.sleep(laatste_wacht)
+            continue
+
+        if r.status_code in (400, 403, 404):
+            raise ApiFout(
+                f"Het model '{model}' werkt niet ({r.status_code}). Waarschijnlijk bestaat "
+                f"het niet meer onder deze naam, of is het niet vrijgegeven op dit account. "
+                f"Kies links in de zijbalk een ander model."
+            )
+
         raise ApiFout(f"API-fout {r.status_code}: {r.text[:300]}")
-    return r.json()
+
+    raise ApiFout("Onbekende fout.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -283,28 +319,55 @@ def genereer_beeld(prompt: str, api_key: str, pogingen: int = 3) -> bytes:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseModalities": ["IMAGE"]},
     }
-    laatste = None
     for poging in range(1, pogingen + 1):
-        try:
-            data = _post(MODEL_BEELD, body, api_key)
-        except QuotaFout as e:
-            if e.wacht is None:
-                raise          # harde limiet: doorproberen heeft geen zin
-            if poging == pogingen:
-                raise
-            time.sleep(min(e.wacht + 2, 30))
-            laatste = e
-            continue
-        except ApiFout:
-            raise
+        data = _post(MODEL_BEELD, body, api_key)
         for kandidaat in data.get("candidates", []):
             for deel in kandidaat.get("content", {}).get("parts", []):
                 inline = deel.get("inlineData") or deel.get("inline_data")
                 if inline and inline.get("data"):
                     return base64.b64decode(inline["data"])
-        laatste = ApiFout("Het antwoord bevatte geen afbeelding.")
         time.sleep(2)
-    raise laatste or ApiFout("Onbekende fout bij het genereren.")
+    raise ApiFout(
+        "Het model gaf geen afbeelding terug. Soms weigert het een onderwerp; "
+        "probeer dit begrip apart opnieuw."
+    )
+
+
+def bewerk_beeld(blob: bytes, wens: str, api_key: str, pogingen: int = 3) -> bytes:
+    """Past een bestaande illustratie aan volgens de wens van de gebruiker."""
+    opdracht = (
+        f"Pas deze illustratie aan. Wat er anders moet: {wens}\n\n"
+        f"Verander verder zo min mogelijk aan het beeld. Houd dezelfde stijl aan: "
+        f"{STIJL_BEGRIP}"
+    )
+    body = {
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": "image/png",
+                             "data": base64.b64encode(blob).decode()}},
+            {"text": opdracht},
+        ]}],
+        "generationConfig": {"responseModalities": ["IMAGE"]},
+    }
+    for _ in range(pogingen):
+        data = _post(MODEL_BEELD, body, api_key)
+        for kandidaat in data.get("candidates", []):
+            for deel in kandidaat.get("content", {}).get("parts", []):
+                inline = deel.get("inlineData") or deel.get("inline_data")
+                if inline and inline.get("data"):
+                    return base64.b64decode(inline["data"])
+        time.sleep(2)
+    raise ApiFout(
+        "Het model gaf geen aangepaste afbeelding terug. Probeer je wens anders te "
+        "formuleren, of maak de illustratie helemaal opnieuw."
+    )
+
+
+def genereer_beeld_extra(begrip: str, uitleg: str, wens: str, api_key: str) -> bytes:
+    """Maakt een nieuwe illustratie, met een extra aanwijzing van de leerkracht."""
+    prompt = prompt_begrip(begrip, uitleg)
+    if wens and wens.strip():
+        prompt += f"\n\nExtra aanwijzing van de leerkracht: {wens.strip()}"
+    return genereer_beeld(prompt, api_key)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -397,13 +460,17 @@ def vlag(c, code, x, y, b, h):
 # PDF-OPMAAK
 # ─────────────────────────────────────────────────────────────────────────────
 
-KAART_B = 88 * mm
-KAART_H = 128 * mm
-MARGE_X = 12 * mm
-MARGE_Y = 12 * mm
-VOOR_H = 76 * mm
-ACHTER_H = 34 * mm
-INSET = 5 * mm
+KAART_B = 128 * mm
+KAART_H = 184 * mm
+MARGE_Y = 13 * mm
+VOOR_H = 110 * mm
+ACHTER_H = 50 * mm
+INSET = 7 * mm
+
+BEELD_B = 64 * mm
+BEELD_H = 50 * mm
+VLAG_B = 17 * mm
+VLAG_H = 11 * mm
 
 
 def _afgerond(c, x, y, b, h, radius=4 * mm):
@@ -435,27 +502,29 @@ def _wikkel(tekst, font, grootte, maxbreedte):
     return regels
 
 
-def _plaats_beeld(c, blob, x, y, b, h, radius=2 * mm):
+def _dek_beeld(c, blob, x, y, b, h, radius=None):
+    """Vult het vak volledig met de afbeelding en snijdt het overschot weg."""
     from reportlab.lib.utils import ImageReader
+    lezer = ImageReader(io.BytesIO(blob))
+    iw, ih = lezer.getSize()
+    schaal = max(b / iw, h / ih)
+    nb, nh = iw * schaal, ih * schaal
+
     c.saveState()
     p = c.beginPath()
-    p.roundRect(x, y, b, h, radius)
+    if radius:
+        p.roundRect(x, y, b, h, radius)
+    else:
+        p.rect(x, y, b, h)
     c.clipPath(p, stroke=0)
-    c.drawImage(ImageReader(io.BytesIO(blob)), x, y, b, h,
-                preserveAspectRatio=True, anchor="c", mask="auto")
+    c.drawImage(lezer, x - (nb - b) / 2, y - (nh - h) / 2, nb, nh,
+                preserveAspectRatio=False, mask="auto")
     c.restoreState()
 
 
 def _teken_kaart(c, x, y, rij, plaatje, achtergrond, snijlijnen):
     if achtergrond:
-        c.saveState()
-        p = c.beginPath()
-        p.rect(x, y, KAART_B, KAART_H)
-        c.clipPath(p, stroke=0)
-        from reportlab.lib.utils import ImageReader
-        c.drawImage(ImageReader(io.BytesIO(achtergrond)), x, y, KAART_B, KAART_H,
-                    preserveAspectRatio=True, anchor="c", mask="auto")
-        c.restoreState()
+        _dek_beeld(c, achtergrond, x, y, KAART_B, KAART_H)
     else:
         c.setFillColor(HexColor("#C1440E"))
         c.rect(x, y, KAART_B, KAART_H, stroke=0, fill=1)
@@ -464,62 +533,53 @@ def _teken_kaart(c, x, y, rij, plaatje, achtergrond, snijlijnen):
 
     # voorkant
     vy = y + KAART_H - INSET - VOOR_H
-    _afgerond(c, x + INSET, vy, binnen_b, VOOR_H)
+    _afgerond(c, x + INSET, vy, binnen_b, VOOR_H, 6 * mm)
 
     c.setFillColor(HexColor("#444444"))
-    c.setFont("Helvetica", 8)
-    c.drawRightString(x + INSET + binnen_b - 4 * mm, vy + VOOR_H - 8 * mm, rij.get("les", ""))
+    c.setFont("Helvetica", 11)
+    c.drawRightString(x + INSET + binnen_b - 6 * mm, vy + VOOR_H - 11 * mm, rij.get("les", ""))
 
-    beeld_b, beeld_h = 44 * mm, 34 * mm
-    bx = x + INSET + (binnen_b - beeld_b) / 2
-    by = vy + VOOR_H - 6 * mm - beeld_h
+    bx = x + INSET + (binnen_b - BEELD_B) / 2
+    by = vy + VOOR_H - 9 * mm - BEELD_H
     if plaatje:
-        _plaats_beeld(c, plaatje, bx, by, beeld_b, beeld_h)
+        _dek_beeld(c, plaatje, bx, by, BEELD_B, BEELD_H, radius=3 * mm)
     else:
         c.setFillColor(HexColor("#e8e8e8"))
-        c.roundRect(bx, by, beeld_b, beeld_h, 2 * mm, stroke=0, fill=1)
+        c.roundRect(bx, by, BEELD_B, BEELD_H, 3 * mm, stroke=0, fill=1)
 
-    vlag_b, vlag_h = 12 * mm, 8 * mm
-    fx = x + INSET + 5 * mm
-    fy = by - 13 * mm
-    vlag(c, "nl", fx, fy, vlag_b, vlag_h)
+    fx = x + INSET + 7 * mm
+    fy = by - 18 * mm
+    vlag(c, "nl", fx, fy, VLAG_B, VLAG_H)
 
-    tekst_x = fx + vlag_b + 3 * mm
-    ruimte = (x + INSET + binnen_b - 4 * mm) - tekst_x
-    g = _pas(rij["begrip"], "Helvetica-Bold", 15, ruimte)
+    tekst_x = fx + VLAG_B + 4 * mm
+    ruimte = (x + INSET + binnen_b - 6 * mm) - tekst_x
+    g = _pas(rij["begrip"], "Helvetica-Bold", 21, ruimte)
     c.setFillColor(black)
     c.setFont("Helvetica-Bold", g)
-    c.drawString(tekst_x, fy + 2.2 * mm, rij["begrip"])
+    c.drawString(tekst_x, fy + 3 * mm, rij["begrip"])
 
     c.setFillColor(HexColor("#222222"))
-    ug = 7.6
-    regels = _wikkel(rij["uitleg"], "Helvetica-Oblique", ug, binnen_b - 12 * mm)
-    while len(regels) > 4 and ug > 5.5:
+    ug = 10.5
+    regels = _wikkel(rij["uitleg"], "Helvetica-Oblique", ug, binnen_b - 16 * mm)
+    while len(regels) > 4 and ug > 7.5:
         ug -= 0.3
-        regels = _wikkel(rij["uitleg"], "Helvetica-Oblique", ug, binnen_b - 12 * mm)
+        regels = _wikkel(rij["uitleg"], "Helvetica-Oblique", ug, binnen_b - 16 * mm)
     c.setFont("Helvetica-Oblique", ug)
-    uy = fy - 7 * mm
+    uy = fy - 10 * mm
     for regel in regels:
         c.drawCentredString(x + INSET + binnen_b / 2, uy, regel)
         uy -= ug * 1.35
 
     # achterkant
     ay = y + INSET
-    _afgerond(c, x + INSET, ay, binnen_b, ACHTER_H)
+    _afgerond(c, x + INSET, ay, binnen_b, ACHTER_H, 6 * mm)
     for i, (code, veld) in enumerate([("en", "engels"), ("fy", "fries")]):
-        ry = ay + ACHTER_H - (i + 1) * (ACHTER_H / 2) + (ACHTER_H / 2 - vlag_h) / 2
-        vlag(c, code, fx, ry, vlag_b, vlag_h)
-        g = _pas(rij[veld], "Helvetica-Bold", 14, ruimte)
+        ry = ay + ACHTER_H - (i + 1) * (ACHTER_H / 2) + (ACHTER_H / 2 - VLAG_H) / 2
+        vlag(c, code, fx, ry, VLAG_B, VLAG_H)
+        g = _pas(rij[veld], "Helvetica-Bold", 19, ruimte)
         c.setFillColor(black)
         c.setFont("Helvetica-Bold", g)
-        c.drawString(tekst_x, ry + 2.2 * mm, rij[veld])
-
-    fold_y = ay + ACHTER_H + (vy - ay - ACHTER_H) / 2
-    c.setStrokeColor(Color(1, 1, 1, alpha=0.75))
-    c.setLineWidth(0.6)
-    c.setDash(2, 2)
-    c.line(x + 3 * mm, fold_y, x + KAART_B - 3 * mm, fold_y)
-    c.setDash()
+        c.drawString(tekst_x, ry + 3 * mm, rij[veld])
 
     if snijlijnen:
         c.setStrokeColor(HexColor("#999999"))
@@ -529,22 +589,20 @@ def _teken_kaart(c, x, y, rij, plaatje, achtergrond, snijlijnen):
 
 def bouw_pdf(rijen, plaatjes: dict, achtergrond: bytes | None,
              snijlijnen: bool = True) -> bytes:
-    """Bouwt de PDF en geeft hem terug als bytes."""
+    """Bouwt de PDF liggend, twee kaarten per pagina, en geeft hem terug als bytes."""
     buffer = io.BytesIO()
-    c = pdfcanvas.Canvas(buffer, pagesize=A4)
-    pb, ph = A4
-    kolommen, rijen_pp = 2, 2
-    per_pagina = kolommen * rijen_pp
-    tussen_x = (pb - 2 * MARGE_X - kolommen * KAART_B) / max(kolommen - 1, 1)
-    tussen_y = (ph - 2 * MARGE_Y - rijen_pp * KAART_H) / max(rijen_pp - 1, 1)
+    liggend = (A4[1], A4[0])
+    c = pdfcanvas.Canvas(buffer, pagesize=liggend)
+    pb, ph = liggend
+
+    marge_x = (pb - 2 * KAART_B) / 3
+    y = (ph - KAART_H) / 2
 
     for i, rij in enumerate(rijen):
-        pos = i % per_pagina
+        pos = i % 2
         if i and pos == 0:
             c.showPage()
-        kol, rj = pos % kolommen, pos // kolommen
-        x = MARGE_X + kol * (KAART_B + tussen_x)
-        y = ph - MARGE_Y - (rj + 1) * KAART_H - rj * tussen_y
+        x = marge_x + pos * (KAART_B + marge_x)
         _teken_kaart(c, x, y, rij, plaatjes.get(rij["begrip"]), achtergrond, snijlijnen)
 
     c.save()

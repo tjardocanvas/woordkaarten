@@ -8,6 +8,7 @@ Starten:   streamlit run app.py
 
 import os
 import io
+import csv
 import zipfile
 
 import pandas as pd
@@ -166,7 +167,12 @@ if "tabel" in st.session_state:
             "Laat deze Friese vertalingen even nakijken: " + ", ".join(onzeker) + "."
         )
 
-    st.caption("Klopt er iets niet? Klik in een vakje en pas het aan.")
+    st.caption(
+        "Klopt er iets niet? Klik in een vakje en pas het aan. Onderaan de tabel staat "
+        "een lege regel: daar voeg je een eigen begrip toe. Vul dan alle vijf de kolommen "
+        "in — de illustratie wordt straks gemaakt op basis van het begrip én de uitleg. "
+        "Een rij weghalen doe je door hem links te selecteren en op je delete-toets te drukken."
+    )
     tabel = st.data_editor(
         st.session_state["tabel"],
         num_rows="dynamic",
@@ -228,6 +234,7 @@ if "tabel" in st.session_state:
                     st.warning(f"De achtergrond lukte niet: {e}")
 
             if not geblokkeerd:
+                op_rij = 0
                 for i, rij in enumerate(rijen, start=1):
                     begrip = rij["begrip"]
                     balk.progress(i / totaal, f"Illustratie {i} van {len(rijen)}: {begrip}")
@@ -237,9 +244,16 @@ if "tabel" in st.session_state:
                         plaatjes[begrip] = kaarten.genereer_beeld(
                             kaarten.prompt_begrip(begrip, rij.get("uitleg", "")), sleutel
                         )
+                        op_rij = 0
                     except kaarten.QuotaFout as e:
                         geblokkeerd = str(e)
                         break
+                    except kaarten.DrukFout as e:
+                        op_rij += 1
+                        mislukt.append(begrip)
+                        if op_rij >= 3:
+                            geblokkeerd = str(e)
+                            break
                     except kaarten.ApiFout as e:
                         mislukt.append(f"{begrip} ({e})")
 
@@ -249,65 +263,178 @@ if "tabel" in st.session_state:
             if geblokkeerd:
                 st.error(geblokkeerd)
                 st.info(
-                    "De kaarten hieronder zijn wel gemaakt, met lege vakjes waar de "
-                    "illustraties komen. Zodra beeldgeneratie werkt kun je ze opnieuw "
-                    "maken; de tabel blijft staan."
+                    "Wat al gelukt is blijft bewaard. Klik straks opnieuw op *Maak de "
+                    "kaarten* — dan worden alleen de ontbrekende illustraties gemaakt, "
+                    "dus je betaalt niets dubbel."
                 )
 
         pdf = kaarten.bouw_pdf(rijen, plaatjes, achtergrond, snijlijnen)
         st.session_state["pdf"] = pdf
+        st.session_state["rijen"] = rijen
+        st.session_state["snijlijnen"] = snijlijnen
 
         if mislukt:
             st.warning("Deze illustraties lukten niet: " + "; ".join(mislukt))
         st.success(f"{len(rijen)} kaarten gemaakt.")
 
 
-# ── stap 4: downloaden ──────────────────────────────────────────────────────
+# ── stap 4: bijsturen en downloaden ─────────────────────────────────────────
+
+def herbouw_pdf():
+    """Bouwt de PDF opnieuw met de huidige plaatjes."""
+    if st.session_state.get("rijen"):
+        st.session_state["pdf"] = kaarten.bouw_pdf(
+            st.session_state["rijen"],
+            st.session_state.get("plaatjes", {}),
+            st.session_state.get("achtergrond"),
+            st.session_state.get("snijlijnen", True),
+        )
+
 
 if st.session_state.get("pdf"):
-    st.subheader("4. Downloaden")
+    plaatjes = st.session_state.get("plaatjes") or {}
+
+    # ── bijsturen ───────────────────────────────────────────────────────────
+    if plaatjes:
+        st.subheader("4. Illustraties bijsturen")
+        st.caption(
+            "Niet tevreden over een plaatje? Zeg hieronder wat er anders moet. "
+            "De rest blijft ongemoeid."
+        )
+
+        kolommen = st.columns(5)
+        for i, (begrip, blob) in enumerate(plaatjes.items()):
+            with kolommen[i % 5]:
+                st.image(blob, caption=begrip, use_container_width=True)
+
+        keuze = st.selectbox("Welke illustratie?", sorted(plaatjes.keys()))
+        wens = st.text_area(
+            "Wat moet er anders?",
+            placeholder="Bijvoorbeeld: maak de wortel oranjer en haal het groen weg. "
+                        "Of: laat alleen één dier zien in plaats van twee.",
+            height=80,
+            key="wens",
+        )
+
+        knop1, knop2 = st.columns(2)
+
+        with knop1:
+            if st.button("Pas deze illustratie aan", use_container_width=True):
+                if not wens.strip():
+                    st.warning("Schrijf eerst op wat er anders moet.")
+                else:
+                    with st.spinner("Bezig met aanpassen…"):
+                        try:
+                            st.session_state["plaatjes"][keuze] = kaarten.bewerk_beeld(
+                                plaatjes[keuze], wens, sleutel
+                            )
+                            herbouw_pdf()
+                            st.success(f"'{keuze}' is aangepast.")
+                        except kaarten.ApiFout as e:
+                            st.error(str(e))
+
+        with knop2:
+            if st.button("Maak helemaal opnieuw", use_container_width=True):
+                rij = next((r for r in st.session_state.get("rijen", [])
+                            if r["begrip"] == keuze), None)
+                with st.spinner("Bezig met maken…"):
+                    try:
+                        st.session_state["plaatjes"][keuze] = kaarten.genereer_beeld_extra(
+                            keuze, (rij or {}).get("uitleg", ""), wens, sleutel
+                        )
+                        herbouw_pdf()
+                        st.success(f"'{keuze}' is opnieuw gemaakt.")
+                    except kaarten.ApiFout as e:
+                        st.error(str(e))
+
+        with st.expander("De achtergrond aanpassen"):
+            achtergrond_wens = st.text_input(
+                "Wat moet er anders aan de achtergrond?",
+                placeholder="Bijvoorbeeld: donkerder, en meer rotsen aan de onderkant.",
+            )
+            if st.button("Nieuwe achtergrond maken"):
+                with st.spinner("Bezig…"):
+                    try:
+                        basis = kaarten.prompt_achtergrond(st.session_state.get("thema", ""))
+                        if achtergrond_wens.strip():
+                            basis += f"\n\nExtra aanwijzing: {achtergrond_wens.strip()}"
+                        st.session_state["achtergrond"] = kaarten.genereer_beeld(basis, sleutel)
+                        herbouw_pdf()
+                        st.success("Nieuwe achtergrond gemaakt.")
+                    except kaarten.ApiFout as e:
+                        st.error(str(e))
+
+    # ── downloaden ──────────────────────────────────────────────────────────
+    st.subheader("5. Downloaden")
 
     naam = (st.session_state.get("thema") or "woordkaarten").lower()
     naam = "".join(t if t.isalnum() else "-" for t in naam).strip("-") or "woordkaarten"
 
-    st.download_button(
-        "Download de PDF",
-        data=st.session_state["pdf"],
-        file_name=f"{naam}.pdf",
-        mime="application/pdf",
-        type="primary",
+    kolom_a, kolom_b = st.columns(2)
+
+    with kolom_a:
+        st.download_button(
+            "PDF om te printen",
+            data=st.session_state["pdf"],
+            file_name=f"{naam}.pdf",
+            mime="application/pdf",
+            type="primary",
+            use_container_width=True,
+        )
+
+    with kolom_b:
+        pakket = io.BytesIO()
+        with zipfile.ZipFile(pakket, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(f"{naam}.pdf", st.session_state["pdf"])
+
+            for begrip, blob in plaatjes.items():
+                veilig = "".join(t if t.isalnum() else "-" for t in begrip).strip("-")
+                z.writestr(f"illustraties/{veilig}.png", blob)
+
+            if st.session_state.get("achtergrond"):
+                z.writestr("illustraties/_achtergrond.png", st.session_state["achtergrond"])
+
+            regels = st.session_state.get("rijen", [])
+            if regels:
+                uit = io.StringIO()
+                schrijver = csv.writer(uit, quoting=csv.QUOTE_ALL)
+                schrijver.writerow(["Les", "Begrip", "Uitleg", "Engels", "Fries", "Afbeelding"])
+                for r in regels:
+                    veilig = "".join(t if t.isalnum() else "-" for t in r["begrip"]).strip("-")
+                    schrijver.writerow([
+                        r.get("les", ""), r["begrip"], r.get("uitleg", ""),
+                        r.get("engels", ""), r.get("fries", ""), f"{veilig}.png",
+                    ])
+                z.writestr("begrippen.csv", "\ufeff" + uit.getvalue())
+
+            z.writestr("LEESMIJ.txt", (
+                f"Woordkaarten — {st.session_state.get('thema', '')}\n"
+                f"{'=' * 60}\n\n"
+                f"IN CANVA OPENEN\n"
+                f"Ga naar canva.com, klik rechtsboven op 'Een ontwerp maken' en kies\n"
+                f"'Bestand importeren'. Selecteer {naam}.pdf. Canva bouwt elke pagina om\n"
+                f"tot een bewerkbaar ontwerp: de teksten worden gewone tekstvakken en de\n"
+                f"illustraties losse elementen die je kunt verplaatsen of vervangen.\n\n"
+                f"BULK CREATE\n"
+                f"Wil je liever je eigen Canva-sjabloon gebruiken: begrippen.csv is klaar\n"
+                f"voor Bulk Create. De kolom 'Afbeelding' vertelt welk bestand uit de map\n"
+                f"illustraties bij welke rij hoort.\n\n"
+                f"MAP ILLUSTRATIES\n"
+                f"Alle plaatjes los, plus de achtergrond. Sleep de hele map in één keer\n"
+                f"naar je Canva-uploads.\n"
+            ))
+
+        st.download_button(
+            "Compleet pakket (zip)",
+            data=pakket.getvalue(),
+            file_name=f"{naam}-pakket.zip",
+            mime="application/zip",
+            use_container_width=True,
+            help="PDF, alle losse illustraties en een CSV — om in Canva te importeren "
+                 "of te bewaren als dossier.",
+        )
+
+    st.caption(
+        "Het PDF-bestand kun je rechtstreeks in Canva openen via *Een ontwerp maken → "
+        "Bestand importeren*. Canva zet elke pagina om in een bewerkbaar ontwerp."
     )
-
-    plaatjes = st.session_state.get("plaatjes") or {}
-    if plaatjes:
-        with st.expander(f"De {len(plaatjes)} illustraties bekijken"):
-            st.caption(
-                "Vink aan wat je opnieuw wilt laten maken. De rest blijft staan, "
-                "dus dat kost niets extra."
-            )
-            opnieuw = []
-            kolommen = st.columns(4)
-            for i, (begrip, blob) in enumerate(plaatjes.items()):
-                with kolommen[i % 4]:
-                    st.image(blob, caption=begrip, use_container_width=True)
-                    if st.checkbox("opnieuw", key=f"herkans-{begrip}"):
-                        opnieuw.append(begrip)
-
-            if opnieuw and st.button(f"Maak {len(opnieuw)} illustratie(s) opnieuw"):
-                for begrip in opnieuw:
-                    st.session_state["plaatjes"].pop(begrip, None)
-                    st.session_state.pop(f"herkans-{begrip}", None)
-                st.session_state.pop("pdf", None)
-                st.rerun()
-
-            zip_buffer = io.BytesIO()
-            with zipfile.ZipFile(zip_buffer, "w") as z:
-                for begrip, blob in plaatjes.items():
-                    veilig = "".join(t if t.isalnum() else "-" for t in begrip).strip("-")
-                    z.writestr(f"{veilig}.png", blob)
-            st.download_button(
-                "Download de losse illustraties (zip)",
-                data=zip_buffer.getvalue(),
-                file_name=f"{naam}-illustraties.zip",
-                mime="application/zip",
-            )
