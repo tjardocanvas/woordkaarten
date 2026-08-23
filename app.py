@@ -211,6 +211,36 @@ if "tabel" in st.session_state:
 
     st.subheader("3. Kaarten maken")
 
+    with st.expander("Eerder gemaakte illustraties hergebruiken"):
+        st.caption(
+            "Heb je dit hoofdstuk eerder gemaakt, of heeft een collega een pakket? "
+            "Upload de zip hier. Illustraties die erin zitten worden overgenomen en "
+            "hoeven niet opnieuw gemaakt te worden."
+        )
+        eerder = st.file_uploader("Een eerder gedownload pakket (zip)", type=["zip"],
+                                  key="hergebruik")
+        if eerder and st.button("Illustraties overnemen"):
+            overgenomen = 0
+            bestaand = st.session_state.get("plaatjes", {})
+            try:
+                with zipfile.ZipFile(eerder) as z:
+                    namen = {n.rsplit("/", 1)[-1].rsplit(".", 1)[0]: n
+                             for n in z.namelist() if n.lower().endswith(".png")}
+                    if "_achtergrond" in namen:
+                        st.session_state["achtergrond"] = z.read(namen.pop("_achtergrond"))
+                    for r in tabel.fillna("").to_dict("records"):
+                        begrip = str(r.get("begrip", "")).strip()
+                        if not begrip or begrip in bestaand:
+                            continue
+                        veilig = "".join(t if t.isalnum() else "-" for t in begrip).strip("-")
+                        if veilig in namen:
+                            bestaand[begrip] = z.read(namen[veilig])
+                            overgenomen += 1
+                st.session_state["plaatjes"] = bestaand
+                st.success(f"{overgenomen} illustratie(s) overgenomen. Die worden niet opnieuw gemaakt.")
+            except zipfile.BadZipFile:
+                st.error("Dit is geen geldig zip-bestand.")
+
     beeld_mogelijk = st.session_state.get("beeld_mogelijk", True)
     met_beeld = st.toggle(
         "Met illustraties",

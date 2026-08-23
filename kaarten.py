@@ -53,6 +53,14 @@ class DrukFout(ApiFout):
     """Google heeft het te druk (5xx). Gaat vanzelf over."""
 
 
+class ModelFout(ApiFout):
+    """Het model weigert het verzoek (400/403/404)."""
+
+    def __init__(self, boodschap, code=None):
+        super().__init__(boodschap)
+        self.code = code
+
+
 def _lees_429(r) -> QuotaFout:
     """Haalt uit een 429-antwoord of dit tijdelijk is of een harde limiet."""
     wacht, limiet = None, None
@@ -203,10 +211,11 @@ def _post(model: str, body: dict, api_key: str, timeout: int = 180,
             continue
 
         if r.status_code in (400, 403, 404):
-            raise ApiFout(
+            raise ModelFout(
                 f"Het model '{model}' werkt niet ({r.status_code}). Waarschijnlijk bestaat "
                 f"het niet meer onder deze naam, of is het niet vrijgegeven op dit account. "
-                f"Kies links in de zijbalk een ander model."
+                f"Kies links in de zijbalk een ander model.",
+                code=r.status_code,
             )
 
         raise ApiFout(f"API-fout {r.status_code}: {r.text[:300]}")
@@ -371,63 +380,66 @@ def prompt_achtergrond(thema: str, groep: str = "groep 5/6") -> str:
     )
 
 
-def genereer_beeld(prompt: str, api_key: str, pogingen: int = 3) -> bytes:
-    """Vraagt één afbeelding op en geeft de ruwe PNG-bytes terug."""
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseModalities": ["IMAGE"]},
-    }
-    for poging in range(1, pogingen + 1):
-        data = _post(MODEL_BEELD, body, api_key)
+def _vraag_beeld(delen: list, api_key: str, zuinig: bool = True,
+                 pogingen: int = 3) -> bytes:
+    """Het eigenlijke beeldverzoek. Vraagt zuinig om een vierkant 1K-beeld; kent het
+    model die instelling niet, dan gaat het zonder opnieuw."""
+    def bouw(met_config: bool) -> dict:
+        cfg = {"responseModalities": ["IMAGE"]}
+        if met_config:
+            cfg["imageConfig"] = {"aspectRatio": "1:1", "imageSize": "1K"}
+        return {"contents": [{"parts": delen}], "generationConfig": cfg}
+
+    met_config = zuinig
+    for _ in range(pogingen):
+        try:
+            data = _post(MODEL_BEELD, bouw(met_config), api_key)
+        except ModelFout as e:
+            if met_config and e.code == 400:
+                met_config = False      # dit model kent imageConfig niet
+                continue
+            raise
         for kandidaat in data.get("candidates", []):
             for deel in kandidaat.get("content", {}).get("parts", []):
                 inline = deel.get("inlineData") or deel.get("inline_data")
                 if inline and inline.get("data"):
                     return base64.b64decode(inline["data"])
         time.sleep(2)
+
     raise ApiFout(
         "Het model gaf geen afbeelding terug. Soms weigert het een onderwerp; "
-        "probeer dit begrip apart opnieuw."
+        "probeer dit begrip apart opnieuw of formuleer de uitleg anders."
     )
 
 
+def genereer_beeld(prompt: str, api_key: str, zuinig: bool = True) -> bytes:
+    """Vraagt een nieuwe afbeelding op en geeft de ruwe PNG-bytes terug."""
+    return _vraag_beeld([{"text": prompt}], api_key, zuinig)
+
+
 def bewerk_beeld(blob: bytes, wens: str, api_key: str,
-                 groep: str = "groep 5/6", pogingen: int = 3) -> bytes:
+                 groep: str = "groep 5/6", zuinig: bool = True) -> bytes:
     """Past een bestaande illustratie aan volgens de wens van de gebruiker."""
     opdracht = (
         f"Pas deze afbeelding aan. Wat er anders moet: {wens}\n\n"
         f"Verander verder zo min mogelijk aan het beeld. Houd deze stijl aan: "
         f"{_stijl(groep)}"
     )
-    body = {
-        "contents": [{"parts": [
-            {"inline_data": {"mime_type": "image/png",
-                             "data": base64.b64encode(blob).decode()}},
-            {"text": opdracht},
-        ]}],
-        "generationConfig": {"responseModalities": ["IMAGE"]},
-    }
-    for _ in range(pogingen):
-        data = _post(MODEL_BEELD, body, api_key)
-        for kandidaat in data.get("candidates", []):
-            for deel in kandidaat.get("content", {}).get("parts", []):
-                inline = deel.get("inlineData") or deel.get("inline_data")
-                if inline and inline.get("data"):
-                    return base64.b64decode(inline["data"])
-        time.sleep(2)
-    raise ApiFout(
-        "Het model gaf geen aangepaste afbeelding terug. Probeer je wens anders te "
-        "formuleren, of maak de illustratie helemaal opnieuw."
-    )
+    delen = [
+        {"inline_data": {"mime_type": "image/png",
+                         "data": base64.b64encode(blob).decode()}},
+        {"text": opdracht},
+    ]
+    return _vraag_beeld(delen, api_key, zuinig)
 
 
 def genereer_beeld_extra(begrip: str, uitleg: str, wens: str, api_key: str,
-                         groep: str = "groep 5/6") -> bytes:
+                         groep: str = "groep 5/6", zuinig: bool = True) -> bytes:
     """Maakt een nieuwe illustratie, met een extra aanwijzing van de leerkracht."""
     prompt = prompt_begrip(begrip, uitleg, groep)
     if wens and wens.strip():
         prompt += f"\n\nExtra aanwijzing van de leerkracht: {wens.strip()}"
-    return genereer_beeld(prompt, api_key)
+    return genereer_beeld(prompt, api_key, zuinig)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
